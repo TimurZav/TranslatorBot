@@ -14,9 +14,10 @@ from fastapi.testclient import TestClient
 
 import cards
 import jobs
+import quick_translate
 
 # CI never needs tokens or a real .env.
-with patch.dict(os.environ, {"TOKEN": "12345:dummy", "OPENAI_API_KEY": "test"}):
+with patch.dict(os.environ, {"TOKEN": "12345:dummy"}):
     import main
 
 OWNER = 16123
@@ -108,6 +109,10 @@ class BotTests(unittest.TestCase):
             self.client.post("/webhook", headers=SECRET, json=update)
         enqueue.assert_not_called()
 
+    def test_explicit_translation(self):
+        draft, _ = quick_translate.draft("whisk — венчик")
+        self.assertEqual(draft, {"Word": "whisk", "Russian": "венчик"})
+
     def test_bad_card(self):
         with self.assertRaises(ValueError):
             cards.Card(**{**CARD.model_dump(), "Example2": "No target here."})
@@ -163,7 +168,7 @@ class Integration(unittest.TestCase):
     def test_delivery(self):
         bot = self.enterContext(patch.object(main, "bot"))
         self.enterContext(patch.object(main.app.state, "bot", bot))
-        self.enterContext(patch.object(cards, "generate", return_value=CARD))
+        self.enterContext(patch.object(quick_translate, "translate", return_value="мост"))
         self.enterContext(patch.object(cards, "photo", return_value=PHOTO))
         track = self.enterContext(patch.object(cards, "track_download"))
         client = TestClient(main.app)
@@ -172,13 +177,20 @@ class Integration(unittest.TestCase):
             self.assertEqual(client.post("/webhook", headers=SECRET, json=data).status_code, 200)
 
         post({"message": copy.deepcopy(MESSAGE)})
-        data = bot.send_photo.call_args.kwargs["reply_markup"].keyboard[0][0].callback_data
+        data = bot.reply_to.call_args.kwargs["reply_markup"].keyboard[0][0].callback_data
         self.assertLessEqual(len(data.encode()), 64)
         self.assertIsNone(jobs.claim(OWNER))
         for _ in range(2):
             post(click(data))
         job = client.post("/anki/claim", headers=AUTH).json()["job"]
-        self.assertEqual(job["payload"]["fields"], CARD.fields())
+        self.assertEqual(job["payload"], {"draft": {"Word": "bridge", "Russian": ""}})
+        self.assertFalse(cards.photo.called)
+        request = {"id": job["id"], "lease": job["lease"], "card": CARD.model_dump()}
+        invalid = {**request, "lease": str(uuid4())}
+        self.assertEqual(client.post("/anki/prepare", headers=AUTH, json=invalid).status_code, 409)
+        self.assertFalse(cards.photo.called)
+        prepared = client.post("/anki/prepare", headers=AUTH, json=request).json()
+        self.assertEqual(prepared["fields"], CARD.fields())
         self.assertIsNone(jobs.claim(OWNER))
         ack = {"id": job["id"], "lease": job["lease"], "result": "added"}
         self.assertEqual(
@@ -186,12 +198,13 @@ class Integration(unittest.TestCase):
         )
         self.assertEqual(client.post("/anki/complete", headers=AUTH, json=ack).status_code, 409)
         track.assert_called_once()
+        bot.edit_message_text.assert_called_once()
         post(click(data))
         self.assertIsNone(jobs.claim(OWNER))
 
     def test_concurrent_claim_and_recovery(self):
-        j = jobs.preview(OWNER, 11, CARD.fields(), PHOTO)
-        self.assertIsNone(jobs.preview(OWNER, 11, CARD.fields(), PHOTO))
+        j = jobs.preview(OWNER, 11, {"fields": CARD.fields(), "photo": PHOTO})
+        self.assertIsNone(jobs.preview(OWNER, 11, {"fields": CARD.fields(), "photo": PHOTO}))
         self.assertIsNone(jobs.enqueue(999, j, 12))
         jobs.enqueue(OWNER, j, 12)
         with ThreadPoolExecutor(4) as pool:

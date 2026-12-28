@@ -33,19 +33,15 @@ def main():
         if old_url and old_url != url + "/webhook":
             raise RuntimeError("Unexpected webhook, refusing cutover")
         if args.action == "preflight":
-            for endpoint, auth in [
-                (
-                    "https://api.openai.com/v1/models/gpt-4o",
-                    "Bearer " + os.environ["OPENAI_API_KEY"],
-                ),
-                (
-                    "https://api.unsplash.com/search/photos?query=bridge&per_page=1",
-                    "Client-ID " + os.environ["UNSPLASH_ACCESS_KEY"],
-                ),
-            ]:
-                requests.get(
-                    endpoint, headers={"Authorization": auth}, timeout=15
-                ).raise_for_status()
+            import quick_translate
+
+            if not quick_translate.translate("bridge") or not quick_translate.translate("мост"):
+                raise RuntimeError("Translation unavailable")
+            requests.get(
+                "https://api.unsplash.com/search/photos?query=bridge&per_page=1",
+                headers={"Authorization": "Client-ID " + os.environ["UNSPLASH_ACCESS_KEY"]},
+                timeout=15,
+            ).raise_for_status()
             return
         if old_url and not bot.delete_webhook(drop_pending_updates=False, timeout=15):
             raise RuntimeError("Telegram rejected cutover")

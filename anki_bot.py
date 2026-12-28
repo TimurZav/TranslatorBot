@@ -16,6 +16,7 @@ from telebot.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 import cards
 import jobs
+import quick_translate
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -72,43 +73,22 @@ def keyboard(label, data):
     return InlineKeyboardMarkup().add(InlineKeyboardButton(label, callback_data=data))
 
 
-def show_preview(bot, llm, message):
+def show_preview(bot, message):
     text = message.text.strip()
     bot.send_chat_action(message.chat.id, "typing")
-    card = cards.generate(llm, text)
-    try:
-        photo = cards.photo(card.photo_query)
-        if not photo:
-            photo = cards.photo(card.Word)
-    except RequestException:
-        bot.reply_to(message, card.preview() + "\n\nСервис фото недоступен. Повтори запрос позже.")
+    draft, label = quick_translate.draft(text)
+    word = draft["Word"]
+    if not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9 ’'.,!?/()-]{0,99}", word):
+        bot.reply_to(message, "Уточни английское слово или отправь пару «слово — перевод».")
         return
-    if not photo:
-        bot.reply_to(message, card.preview() + "\n\nФото не нашлось. Уточни контекст для Anki.")
-        return
-    job_id = jobs.preview(message.from_user.id, message.message_id, card.fields(), photo)
-    if not job_id:
-        return
-    markup = keyboard("📚 Добавить в My English", "anki:" + job_id)
-    caption = (
-        card.preview()
-        + f"\n\n📷 {photo['author']} · Unsplash\n"
-        + photo["profile"]
-        + "?utm_source=translatorbot&utm_medium=referral"
-    )
-    if len(caption.encode("utf-16-le")) <= 2048:
-        try:
-            bot.send_photo(
-                message.chat.id,
-                photo["url"],
-                caption=caption,
-                reply_markup=markup,
-                reply_to_message_id=message.message_id,
-            )
-            return
-        except (ApiException, RequestException):
-            logger.warning("Photo preview unavailable, using text")
-    bot.reply_to(message, caption + "\n" + photo["url"], reply_markup=markup)
+    translation = draft["Russian"] or quick_translate.translate(word)
+    job_id = jobs.preview(message.from_user.id, message.message_id, {"draft": draft})
+    if job_id:
+        bot.reply_to(
+            message,
+            f"{label}\n{word} — {translation}\n\nПосле добавления здесь появятся примеры.",
+            reply_markup=keyboard("📚 Добавить в My English", "anki:" + job_id),
+        )
 
 
 def update_status(bot, owner, message_id, status):
@@ -150,6 +130,32 @@ def claim(request: Request):
     return {"job": jobs.claim(worker_owner(request))}
 
 
+class Preparation(BaseModel):
+    id: UUID
+    lease: UUID
+    card: cards.Card
+
+
+@router.post("/anki/prepare")
+def prepare(request: Request, data: Preparation):
+    owner = worker_owner(request)
+    card = data.card
+    # Persist the generated text before the external call, including on photo errors.
+    row = jobs.save_generated(owner, data.id, data.lease, card.model_dump())
+    if not row:
+        raise HTTPException(409)
+    try:
+        photo = cards.photo(card.photo_query) or cards.photo(card.Word)
+    except RequestException:
+        raise HTTPException(503) from None
+    if not photo:
+        raise HTTPException(503)
+    row = jobs.save_photo(owner, data.id, data.lease, card.fields(), photo)
+    if not row:
+        raise HTTPException(409)
+    return row["payload"]
+
+
 class Result(BaseModel):
     id: UUID
     lease: UUID
@@ -162,8 +168,25 @@ def complete(request: Request, result: Result):
     row = jobs.complete(owner, result.id, result.lease, result.result)
     if not row:
         raise HTTPException(409)
-    if row["status"] != "queued":
-        update_status(request.app.state.bot, owner, row["message_id"], row["status"])
+    bot = request.app.state.bot
+    if row["status"] == "added" and row["payload"].get("generated"):
+        card = cards.Card.model_validate(row["payload"]["generated"])
+        photo = row["payload"]["photo"]
+        try:
+            bot.edit_message_text(
+                card.preview()
+                + f"\n\n📷 {photo['author']} · Unsplash\n"
+                + photo["profile"]
+                + "?utm_source=translatorbot&utm_medium=referral",
+                chat_id=owner,
+                message_id=row["message_id"],
+                reply_markup=keyboard(LABELS["added"], "done"),
+                disable_web_page_preview=True,
+            )
+        except (ApiException, RequestException):
+            update_status(bot, owner, row["message_id"], "added")
+    elif row["status"] != "queued":
+        update_status(bot, owner, row["message_id"], row["status"])
     if row["status"] == "added":
         try:
             cards.track_download(row["payload"]["photo"]["download"])

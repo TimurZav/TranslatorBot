@@ -14,7 +14,7 @@ def connect():
     )
 
 
-def preview(owner, request_id, fields, photo):
+def preview(owner, request_id, payload):
     with connect() as db:
         db.execute("""DELETE FROM my_english_jobs
                       WHERE status <> 'queued' AND created_at < now() - interval '30 days'""")
@@ -24,7 +24,7 @@ def preview(owner, request_id, fields, photo):
             VALUES (%s, %s, %s, %s)
             ON CONFLICT (owner_id, request_id) DO NOTHING RETURNING id
         """,
-            (uuid4(), owner, request_id, Jsonb({"fields": fields, "photo": photo})),
+            (uuid4(), owner, request_id, Jsonb(payload)),
         ).fetchone()
         return row["id"].hex if row else None
 
@@ -94,3 +94,29 @@ def link_once(owner):
                 (owner,),
             ).fetchone()
         )
+
+
+def save_generated(owner, job_id, lease, card):
+    with connect() as db:
+        return db.execute(
+            """
+            UPDATE my_english_jobs SET payload = payload || %s
+            WHERE owner_id=%s AND id=%s AND lease=%s AND status='queued'
+              AND payload->'draft'->>'Word'=%s
+              AND payload->'draft'->>'Russian' IN ('', %s)
+            RETURNING payload
+        """,
+            (Jsonb({"generated": card}), owner, job_id, lease, card["Word"], card["Russian"]),
+        ).fetchone()
+
+
+def save_photo(owner, job_id, lease, fields, photo):
+    with connect() as db:
+        return db.execute(
+            """
+            UPDATE my_english_jobs SET payload = payload || %s
+            WHERE owner_id=%s AND id=%s AND lease=%s AND status='queued'
+            RETURNING payload
+        """,
+            (Jsonb({"fields": fields, "photo": photo}), owner, job_id, lease),
+        ).fetchone()

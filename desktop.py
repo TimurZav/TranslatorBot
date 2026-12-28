@@ -16,6 +16,8 @@ from uuid import UUID
 
 import requests
 
+import codex_card
+
 sys.path.insert(0, str(Path.home() / ".codex/skills/my-english/scripts"))
 import add
 import anki_exit
@@ -86,12 +88,17 @@ class Queue:
             timeout=25,
             allow_redirects=False,
         )
+        if action == "prepare" and r.status_code == 503:
+            raise PhotoUnavailable("Photo pending")
         if r.status_code != 200:
             raise RuntimeError(f"Queue {action}: HTTP {r.status_code}")
         return r.json()
 
     def claim(self):
         return self.post("claim", {})["job"]
+
+    def prepare(self, job, card):
+        return self.post("prepare", {"id": job["id"], "lease": job["lease"], "card": card})
 
     def complete(self, job, result):
         return self.post("complete", {"id": job["id"], "lease": job["lease"], "result": result})
@@ -151,11 +158,12 @@ def validate(fields):
     add.prepare(fields)
 
 
-def save(job):
+def save(job, queue):
     payload = job["payload"]
-    fields = payload["fields"]
-    validate(fields)
-    word = fields["Word"]
+    source = payload.get("draft") or payload["fields"]
+    word = source["Word"]
+    if not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9 ’'.,!?/()-]{0,99}", word):
+        raise ValueError("Invalid source word")
     check = add.check(word)
     if check["status"] == "duplicate":
         return "duplicate"
@@ -163,6 +171,16 @@ def save(job):
     variant = normalized[3:] if normalized.startswith("to ") else "to " + normalized
     if variant in check["related"]:
         return "duplicate"
+    if "fields" not in payload:
+        draft = {"Word": word, "Russian": source["Russian"]}
+        if not isinstance(draft["Russian"], str) or len(draft["Russian"]) > 180:
+            raise ValueError("Invalid translation")
+        generated = payload.get("generated") or codex_card.generate(draft)
+        payload = queue.prepare(job, generated)
+    fields = payload["fields"]
+    if fields["Word"] != word or (source.get("Russian") and fields["Russian"] != source["Russian"]):
+        raise ValueError("Changed source text")
+    validate(fields)
     with tempfile.TemporaryDirectory() as folder:
         path = Path(folder) / "photo.jpg"
         download(payload["photo"]["url"], path)
@@ -199,8 +217,13 @@ def run(queue):
                 daily.guard()
                 marker = add.BASE / (".telegram-" + UUID(job["id"]).hex + ".json")
                 try:
-                    result = save(job)
-                except (PhotoUnavailable, requests.RequestException):
+                    result = save(job, queue)
+                except (
+                    PhotoUnavailable,
+                    requests.RequestException,
+                    codex_card.GenerationError,
+                ) as exc:
+                    LOG.warning("Retry job %s (%s)", job["id"], type(exc).__name__)
                     result = "retry"
                 except (ValueError, KeyError, TypeError):
                     result = "failed"

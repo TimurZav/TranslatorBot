@@ -9,3 +9,4 @@
 !poller.py
 !schema.sql
 !Dockerfile
+!quick_translate.py

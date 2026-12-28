@@ -14,7 +14,7 @@ HOME = Path.home()
 CONFIG = HOME / ".config/translatorbot"
 FILES = (
     "Dockerfile .dockerignore requirements.txt compose.yaml anki_bot.py cards.py "
-    "configure.py jobs.py main.py mochi_.py poller.py schema.sql deploy/server.sh"
+    "configure.py jobs.py main.py mochi_.py poller.py quick_translate.py schema.sql deploy/server.sh"
 ).split()
 
 
@@ -26,7 +26,6 @@ def settings():
     }
     names = (
         "TOKEN",
-        "OPENAI_API_KEY",
         "UNSPLASH_ACCESS_KEY",
         "MOCHI_API_KEY",
         "ANKI_WORKER_TOKEN",

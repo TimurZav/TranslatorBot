@@ -17,6 +17,7 @@ class Desktop(unittest.TestCase):
         self.enterContext(patch.object(d.daily, "guard"))
         self.enterContext(patch.object(d, "validate"))
         self.enterContext(patch.object(d, "download"))
+        self.codex = self.enterContext(patch.object(d.codex_card, "generate"))
         self.start = self.enterContext(patch.object(d, "start", return_value=False))
         self.sync = self.enterContext(patch.object(d, "sync"))
         self.add = self.enterContext(patch.object(d.add, "add", return_value={"status": "added"}))
@@ -35,6 +36,44 @@ class Desktop(unittest.TestCase):
         self.q.claim.side_effect = [None]
         d.run(self.q)
         self.start.assert_not_called()
+        self.codex.assert_not_called()
+
+    def test_draft_duplicate_costs_nothing(self):
+        self.job["payload"] = {"draft": {"Word": "to jump", "Russian": ""}}
+        self.check.return_value = {"status": "duplicate"}
+        d.run(self.q)
+        self.codex.assert_not_called()
+        self.q.complete.assert_called_once_with(self.job, "duplicate")
+
+    def test_draft_created_once(self):
+        prepared = self.job["payload"]
+        draft = {"Word": "to jump", "Russian": "прыгать"}
+        self.job["payload"] = {"draft": draft}
+        self.q.prepare.return_value = {**prepared, "fields": draft}
+        d.run(self.q)
+        self.codex.assert_called_once_with(draft)
+        self.add.assert_called_once()
+        self.q.complete.assert_called_once_with(self.job, "added")
+
+    def test_photo_retry_reuses_generated_card(self):
+        self.q.prepare.return_value = self.job["payload"]
+        self.job["payload"] = {
+            "draft": {"Word": "to jump", "Russian": ""},
+            "generated": {"Word": "to jump"},
+        }
+        d.run(self.q)
+        self.codex.assert_not_called()
+        self.add.assert_called_once()
+
+    def test_no_api_fallback(self):
+        import subprocess
+
+        with patch.object(subprocess, "run", return_value=Mock(stdout="API key", stderr="")) as run:
+            with self.assertRaises(d.codex_card.GenerationError):
+                real_generate({"Word": "jump", "Russian": ""})
+            self.assertEqual(run.call_count, 1)
+            self.assertNotIn("OPENAI_API_KEY", run.call_args.kwargs["env"])
+            self.assertNotIn("ANKI_WORKER_TOKEN", run.call_args.kwargs["env"])
 
     def test_daily_still_active(self):
         d.anki_exit.STATE.touch()
@@ -97,5 +136,6 @@ class Desktop(unittest.TestCase):
 
 
 real_download = d.download
+real_generate = d.codex_card.generate
 if __name__ == "__main__":
     unittest.main()
