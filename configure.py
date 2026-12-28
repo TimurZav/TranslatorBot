@@ -5,7 +5,6 @@ import os
 import re
 from pathlib import Path
 
-import requests
 from dotenv import load_dotenv
 from telebot import TeleBot
 
@@ -37,11 +36,16 @@ def main():
 
             if not quick_translate.translate("bridge") or not quick_translate.translate("мост"):
                 raise RuntimeError("Translation unavailable")
-            requests.get(
-                "https://api.unsplash.com/search/photos?query=bridge&per_page=1",
-                headers={"Authorization": "Client-ID " + os.environ["UNSPLASH_ACCESS_KEY"]},
-                timeout=15,
-            ).raise_for_status()
+            import preview_media
+
+            photo, media = preview_media.preview("bridge")
+            if not photo or set(media) != {"Image", "Sound"}:
+                raise RuntimeError("Incomplete preview")
+            print(
+                "Preview ready: 1024x576 JPEG and Kokoro af MP3",
+                len(media["Image"]),
+                len(media["Sound"]),
+            )
             return
         if old_url and not bot.delete_webhook(drop_pending_updates=False, timeout=15):
             raise RuntimeError("Telegram rejected cutover")

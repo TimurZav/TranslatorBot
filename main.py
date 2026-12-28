@@ -44,7 +44,7 @@ def start_bot(message: Message) -> None:
     )
     if anki_bot.is_owner(message.from_user, message.chat):
         welcome_text += (
-            "\n\nДля карточки нажми «Добавить в My English» под переводом. "
+            "\n\nК переводу я подберу фото и озвучу слово. Нажми «Показать примеры» для двух предложений или «Добавить в My English» для карточки. "
             "Примеры появятся после обработки на ноутбуке. Можно задать свой перевод через тире, например «whisk — венчик». Для Mochi отправь /mochi и слово."
         )
     bot.send_message(message.chat.id, welcome_text)
@@ -213,7 +213,7 @@ def process_update(update):
     elif update.callback_query:
         call = update.callback_query
         data = call.data or ""
-        if data.startswith("anki:"):
+        if data.startswith(("anki:", "examples:")):
             anki_bot.handle_click(bot, call)
         elif data.startswith("add_mochi_") and call.message:
             handle_add_to_mochi(call)

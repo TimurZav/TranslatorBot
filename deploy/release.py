@@ -14,8 +14,28 @@ HOME = Path.home()
 CONFIG = HOME / ".config/translatorbot"
 FILES = (
     "Dockerfile .dockerignore requirements.txt compose.yaml anki_bot.py cards.py "
-    "configure.py jobs.py main.py mochi_.py poller.py quick_translate.py schema.sql deploy/server.sh"
+    "configure.py jobs.py main.py mochi_.py poller.py quick_translate.py speech.py preview_media.py schema.sql deploy/server.sh"
 ).split()
+
+
+ASSETS = HOME / "Documents/My-English-preview-20261223/compare-US/webdemo"
+CHECKSUMS = {
+    "af.bin": "a4f11d9d055a12bfa0db2668a3e4f0ef8fd1f1ccca69494479718e44dbf9e41a",
+    "model_quantized.onnx": "0d55b15d4b735d61a21b0105136bc81b8768c4db94753193c19354fa863cd556",
+    "tokenizer.json": "ee301fc39cf903ddbb463564630a28767785e3a11edd6d8226e92d4b4ef131bb",
+}
+
+
+def add_speech_assets(archive):
+    for name, digest in CHECKSUMS.items():
+        path = ASSETS / name
+        if (
+            not path.is_file()
+            or path.is_symlink()
+            or hashlib.sha256(path.read_bytes()).hexdigest() != digest
+        ):
+            raise ValueError(f"Unexpected Kokoro asset {name}")
+        archive.add(path, arcname=f"kokoro/{name}")
 
 
 def settings():
@@ -60,6 +80,7 @@ def main():
         raise SystemExit("Expected release workflow")
     payload = io.BytesIO()
     with tarfile.open(fileobj=payload, mode="w") as archive:
+        add_speech_assets(archive)
         for name in FILES:
             archive.add(name)
         for name, value in settings().items():

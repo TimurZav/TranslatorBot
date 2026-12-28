@@ -1,6 +1,8 @@
 """One local timer tick. Uses system Python and the installed my-english skill."""
 
+import base64
 import fcntl
+import io
 import json
 import logging
 import os
@@ -98,7 +100,10 @@ class Queue:
         return self.post("claim", {})["job"]
 
     def prepare(self, job, card):
-        return self.post("prepare", {"id": job["id"], "lease": job["lease"], "card": card})
+        data = {"id": job["id"], "lease": job["lease"], "card": card}
+        if job["payload"].get("examples_only"):
+            data["examples_only"] = True
+        return self.post("prepare", data)
 
     def complete(self, job, result):
         return self.post("complete", {"id": job["id"], "lease": job["lease"], "result": result})
@@ -158,6 +163,40 @@ def validate(fields):
     add.prepare(fields)
 
 
+def cached_media(job):
+    from PIL import Image
+
+    blobs = {}
+    for key, encoded in job.get("media", {}).items():
+        if key not in {"Image", "Sound"} or len(encoded) > 2 * 1024 * 1024:
+            raise ValueError("Invalid media")
+        blob = base64.b64decode(encoded, validate=True)
+        if key == "Image":
+            try:
+                with Image.open(io.BytesIO(blob), formats=["JPEG"]) as image:
+                    if image.size != (1024, 576):
+                        raise ValueError("Invalid preview size")
+                    image.load()
+            except (OSError, Image.DecompressionBombError) as exc:
+                raise ValueError("Invalid JPEG") from exc
+        elif len(blob) < 4000 or not blob.startswith(b"ID3"):
+            raise ValueError("Invalid pronunciation")
+        blobs[key] = blob
+    return blobs
+
+
+def prepare_card(job, queue):
+    payload = job["payload"]
+    source = payload["draft"]
+    draft = {"Word": source["Word"], "Russian": source["Russian"]}
+    if not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9 ’'.,!?/()-]{0,99}", draft["Word"]):
+        raise ValueError("Invalid source word")
+    if not isinstance(draft["Russian"], str) or len(draft["Russian"]) > 180:
+        raise ValueError("Invalid translation")
+    generated = payload.get("generated") or codex_card.generate(draft)
+    return queue.prepare(job, generated)
+
+
 def save(job, queue):
     payload = job["payload"]
     source = payload.get("draft") or payload["fields"]
@@ -172,19 +211,21 @@ def save(job, queue):
     if variant in check["related"]:
         return "duplicate"
     if "fields" not in payload:
-        draft = {"Word": word, "Russian": source["Russian"]}
-        if not isinstance(draft["Russian"], str) or len(draft["Russian"]) > 180:
-            raise ValueError("Invalid translation")
-        generated = payload.get("generated") or codex_card.generate(draft)
-        payload = queue.prepare(job, generated)
+        payload = prepare_card(job, queue)
     fields = payload["fields"]
     if fields["Word"] != word or (source.get("Russian") and fields["Russian"] != source["Russian"]):
         raise ValueError("Changed source text")
     validate(fields)
+    media = cached_media(job)
     with tempfile.TemporaryDirectory() as folder:
         path = Path(folder) / "photo.jpg"
-        download(payload["photo"]["url"], path)
+        if "Image" in media:
+            path = None
+        else:
+            download(payload["photo"]["url"], path)
         daily.guard()
+        if media:
+            return add.add(fields, path, cached_media=media)["status"]
         return add.add(fields, path)["status"]
 
 
@@ -211,13 +252,22 @@ def run(queue):
         anki_exit.STATE.unlink(missing_ok=True)
         results = []
         launched = False
+        started = False
         try:
-            launched = start()
             for index in range(MAX_BATCH):
-                daily.guard()
+                examples_only = job["payload"].get("examples_only")
+                if not examples_only:
+                    if not started:
+                        launched = start()
+                        started = True
+                    daily.guard()
                 marker = add.BASE / (".telegram-" + UUID(job["id"]).hex + ".json")
                 try:
-                    result = save(job, queue)
+                    if examples_only:
+                        prepare_card(job, queue)
+                        result = "examples"
+                    else:
+                        result = save(job, queue)
                 except (
                     PhotoUnavailable,
                     requests.RequestException,
@@ -239,7 +289,8 @@ def run(queue):
                 job = queue.claim()
                 if not job:
                     break
-            sync()
+            if started:
+                sync()
         except Exception:
             # Never claim success on uncertain writes. Expired leases recover lost replies.
             for pending in [j for j, _, _ in results] + ([job] if job else []):

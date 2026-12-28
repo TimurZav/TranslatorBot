@@ -1,5 +1,6 @@
 """No Telegram, model, or Anki traffic. DB tests require a disposable local database."""
 
+import base64
 import copy
 import hashlib
 import os
@@ -13,8 +14,10 @@ from uuid import uuid4
 from fastapi.testclient import TestClient
 
 import cards
+import anki_bot
 import jobs
 import quick_translate
+import preview_media
 
 # CI never needs tokens or a real .env.
 with patch.dict(os.environ, {"TOKEN": "12345:dummy"}):
@@ -67,14 +70,19 @@ MESSAGE = {
 }
 
 
-def click(data, user=USER):
+def click(data, user=USER, photo=False):
+    message = dict(MESSAGE, message_id=15)
+    if photo:
+        message["photo"] = [{"file_id": "f", "file_unique_id": "u", "width": 1024, "height": 576}]
+        message.pop("text")
+
     return {
         "callback_query": {
             "id": "42",
             "from": user,
             "chat_instance": "50",
             "data": data,
-            "message": dict(MESSAGE, message_id=15),
+            "message": message,
         }
     }
 
@@ -109,9 +117,40 @@ class BotTests(unittest.TestCase):
             self.client.post("/webhook", headers=SECRET, json=update)
         enqueue.assert_not_called()
 
+    def test_long_caption_keeps_examples_and_add_button(self):
+        card = CARD.model_dump()
+        card.update(
+            Translation1="да" * 130,
+            Translation2="нет" * 90,
+            Meaning="M" * 230,
+            Example1="**bridge** " + "a" * 180,
+            Example2="**bridge** " + "b" * 180,
+        )
+        row = {
+            "payload": {"generated": card, "caption": True},
+            "message_id": 15,
+            "status": "preview",
+        }
+        anki_bot.show_card(self.bot, OWNER, row, "a" * 32)
+        self.bot.edit_message_caption.assert_not_called()
+        self.assertIn(card["Translation2"], self.bot.send_message.call_args.args[1])
+        button = self.bot.edit_message_reply_markup.call_args.kwargs["reply_markup"].keyboard[0][0]
+        self.assertEqual(button.callback_data, "anki:" + "a" * 32)
+
     def test_explicit_translation(self):
         draft, _ = quick_translate.draft("whisk — венчик")
         self.assertEqual(draft, {"Word": "whisk", "Russian": "венчик"})
+
+    @patch.object(cards, "photo", side_effect=TimeoutError)
+    @patch.object(preview_media, "pronounce", return_value=b"sound")
+    def test_photo_error_preserves_sound(self, *_):
+        self.assertEqual(preview_media.preview("bridge"), (None, {"Sound": b"sound"}))
+
+    @patch.object(cards, "photo", return_value=PHOTO)
+    @patch.object(preview_media, "jpeg", return_value=b"image")
+    @patch.object(preview_media, "pronounce", side_effect=ValueError)
+    def test_audio_error_preserves_image(self, *_):
+        self.assertEqual(preview_media.preview("bridge"), (PHOTO, {"Image": b"image"}))
 
     def test_bad_card(self):
         with self.assertRaises(ValueError):
@@ -166,6 +205,7 @@ class Integration(unittest.TestCase):
         self.assertTrue(client.get("/").json()["my_english"])
 
     def test_delivery(self):
+        self.enterContext(patch.object(preview_media, "preview", return_value=(None, {})))
         bot = self.enterContext(patch.object(main, "bot"))
         self.enterContext(patch.object(main.app.state, "bot", bot))
         self.enterContext(patch.object(quick_translate, "translate", return_value="мост"))
@@ -183,7 +223,7 @@ class Integration(unittest.TestCase):
         for _ in range(2):
             post(click(data))
         job = client.post("/anki/claim", headers=AUTH).json()["job"]
-        self.assertEqual(job["payload"], {"draft": {"Word": "bridge", "Russian": ""}})
+        self.assertEqual(job["payload"]["draft"], {"Word": "bridge", "Russian": ""})
         self.assertFalse(cards.photo.called)
         request = {"id": job["id"], "lease": job["lease"], "card": CARD.model_dump()}
         invalid = {**request, "lease": str(uuid4())}
@@ -200,6 +240,79 @@ class Integration(unittest.TestCase):
         track.assert_called_once()
         bot.edit_message_text.assert_called_once()
         post(click(data))
+        self.assertIsNone(jobs.claim(OWNER))
+
+    def test_media_examples_then_add(self):
+        bot = self.enterContext(patch.object(main, "bot"))
+        self.enterContext(patch.object(main.app.state, "bot", bot))
+        self.enterContext(patch.object(quick_translate, "translate", return_value="мост"))
+        photo = self.enterContext(patch.object(cards, "photo", return_value=PHOTO))
+        track = self.enterContext(patch.object(cards, "track_download"))
+        self.enterContext(patch.object(preview_media, "jpeg", return_value=b"previewJPEG"))
+        self.enterContext(patch.object(preview_media, "pronounce", return_value=b"previewMP3"))
+        client = TestClient(main.app)
+
+        def post(data):
+            self.assertEqual(client.post("/webhook", headers=SECRET, json=data).status_code, 200)
+
+        post({"message": copy.deepcopy(MESSAGE)})
+        bot.send_photo.assert_called_once()
+        bot.send_audio.assert_called_once()
+        buttons = bot.send_photo.call_args.kwargs["reply_markup"].keyboard
+        add, examples = buttons[0][0].callback_data, buttons[1][0].callback_data
+        self.assertIn("Показать примеры", buttons[1][0].text)
+        self.assertIsNone(jobs.claim(OWNER))
+        for _ in range(2):
+            post(click(examples, photo=True))
+        job = client.post("/anki/claim", headers=AUTH).json()["job"]
+        self.assertTrue(job["payload"]["examples_only"])
+        self.assertNotIn("media", job)
+        ticket = {k: job[k] for k in ("id", "lease")}
+        data = {**ticket, "card": CARD.model_dump(), "examples_only": True}
+        self.assertNotIn("fields", client.post("/anki/prepare", headers=AUTH, json=data).json())
+        ack = {**ticket, "result": "examples"}
+        self.assertEqual(
+            client.post("/anki/complete", headers=AUTH, json=ack).json()["status"], "preview"
+        )
+        caption = bot.edit_message_caption.call_args
+        self.assertIn(CARD.Translation1, caption.args[0])
+        self.assertIn(CARD.Translation2, caption.args[0])
+        self.assertEqual(caption.kwargs["reply_markup"].keyboard[0][0].callback_data, add)
+        post(click(examples, photo=True))
+        self.assertIsNone(jobs.claim(OWNER))
+        post(click(add, photo=True))
+        job = client.post("/anki/claim", headers=AUTH).json()["job"]
+        self.assertFalse(job["payload"]["examples_only"])
+        self.assertEqual(job["payload"]["generated"], CARD.model_dump())
+        for field, send in (("Image", bot.send_photo), ("Sound", bot.send_audio)):
+            self.assertEqual(
+                base64.b64decode(job["media"][field]), send.call_args.args[1].getvalue()
+            )
+        ticket = {k: job[k] for k in ("id", "lease")}
+        data = {**ticket, "card": job["payload"]["generated"]}
+        prepared = client.post("/anki/prepare", headers=AUTH, json=data).json()
+        self.assertEqual(prepared["fields"], CARD.fields())
+        self.assertEqual(prepared["photo"], PHOTO)
+        ack = {**ticket, "result": "added"}
+        self.assertEqual(
+            client.post("/anki/complete", headers=AUTH, json=ack).json()["status"], "added"
+        )
+        photo.assert_called_once_with("bridge")
+        track.assert_called_once()
+        self.assertEqual(bot.edit_message_caption.call_count, 2)
+
+    def test_add_while_examples_in_progress(self):
+        j = jobs.preview(OWNER, 11, {"draft": {"Word": "bridge", "Russian": ""}})
+        self.assertEqual(jobs.enqueue(OWNER, j, 55, True), "examples")
+        job = jobs.claim(OWNER)
+        self.assertTrue(job["payload"]["examples_only"])
+        self.assertEqual(jobs.enqueue(OWNER, j, 55), "queued")
+        self.assertEqual(jobs.enqueue(OWNER, j, 55, True), "queued")
+        jobs.save_generated(OWNER, j, job["lease"], CARD.model_dump())
+        self.assertEqual(jobs.complete(OWNER, j, job["lease"], "examples")["status"], "queued")
+        adding = jobs.claim(OWNER)
+        self.assertFalse(adding["payload"].get("examples_only"))
+        self.assertEqual(adding["payload"]["generated"], CARD.model_dump())
         self.assertIsNone(jobs.claim(OWNER))
 
     def test_concurrent_claim_and_recovery(self):

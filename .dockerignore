@@ -10,3 +10,7 @@
 !schema.sql
 !Dockerfile
 !quick_translate.py
+!kokoro/
+!kokoro/**
+!speech.py
+!preview_media.py

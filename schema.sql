@@ -21,3 +21,9 @@ CREATE TABLE IF NOT EXISTS my_english_owner (
     owner_id bigint NOT NULL CHECK (owner_id > 0),
     linked_at timestamptz NOT NULL DEFAULT now()
 );
+
+CREATE TABLE IF NOT EXISTS my_english_media (
+    job_id uuid PRIMARY KEY REFERENCES my_english_jobs(id) ON DELETE CASCADE,
+    image bytea,
+    sound bytea
+);

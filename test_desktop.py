@@ -1,10 +1,14 @@
 """Run under system Python with the installed skill. No live Anki access."""
 
+import base64
+import io
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 from uuid import uuid4
+
+from PIL import Image
 
 import desktop as d
 
@@ -37,6 +41,73 @@ class Desktop(unittest.TestCase):
         d.run(self.q)
         self.start.assert_not_called()
         self.codex.assert_not_called()
+
+    def test_installed_skill_only_renders_examples(self):
+        cache = {"Image": b"photo", "Sound": b"pronunciation"}
+
+        class StopBeforeStorage(Exception):
+            pass
+
+        with (
+            patch.object(d.add, "prepare", return_value=({}, ["jump", "first", "second"])),
+            patch.object(d.add, "api", return_value=[True]),
+            patch.object(
+                d.add, "media", return_value={"Audio1": b"one", "Audio2": b"two"}
+            ) as render,
+            patch.object(d.add, "store_media", side_effect=StopBeforeStorage) as store,
+            self.assertRaises(StopBeforeStorage),
+        ):
+            real_add({"Word": "jump"}, None, cached_media=cache)
+        render.assert_called_once_with([None, "first", "second"], None)
+        store.assert_called_once_with({}, {**cache, "Audio1": b"one", "Audio2": b"two"})
+
+    def test_examples_do_not_touch_anki(self):
+        draft = {"Word": "to jump", "Russian": ""}
+        self.job["payload"] = {"draft": draft, "examples_only": True}
+        d.run(self.q)
+        self.start.assert_not_called()
+        self.sync.assert_not_called()
+        self.check.assert_not_called()
+        self.add.assert_not_called()
+        self.codex.assert_called_once_with(draft)
+        self.q.prepare.assert_called_once_with(self.job, self.codex.return_value)
+        self.q.complete.assert_called_once_with(self.job, "examples")
+
+    def test_add_from_preview_uses_original_media_and_text(self):
+        data = io.BytesIO()
+        Image.new("RGB", (1024, 576)).save(data, format="JPEG")
+        blobs = {"Image": data.getvalue(), "Sound": b"ID3" + b"x" * 4096}
+        self.job["media"] = {k: base64.b64encode(v).decode() for k, v in blobs.items()}
+        prepared = self.job["payload"]
+        self.job["payload"] = {
+            "draft": {"Word": "to jump", "Russian": ""},
+            "generated": {"Word": "to jump"},
+        }
+        self.q.prepare.return_value = prepared
+        d.run(self.q)
+        self.codex.assert_not_called()
+        d.download.assert_not_called()
+        self.add.assert_called_once_with(prepared["fields"], None, cached_media=blobs)
+        self.q.complete.assert_called_once_with(self.job, "added")
+
+    def test_reject_invalid_media(self):
+        self.job["media"] = {"Image": "eA=="}
+        d.run(self.q)
+        self.add.assert_not_called()
+        self.q.complete.assert_called_once_with(self.job, "failed")
+
+    def test_examples_then_add_in_same_batch(self):
+        example = {
+            "id": str(uuid4()),
+            "payload": {"draft": {"Word": "jump", "Russian": ""}, "examples_only": True},
+        }
+        self.q.claim.side_effect = [example, self.job, None]
+        d.run(self.q)
+        self.start.assert_called_once()
+        self.sync.assert_called_once()
+        self.add.assert_called_once()
+        self.q.complete.assert_any_call(example, "examples")
+        self.q.complete.assert_any_call(self.job, "added")
 
     def test_draft_duplicate_costs_nothing(self):
         self.job["payload"] = {"draft": {"Word": "to jump", "Russian": ""}}
@@ -135,6 +206,7 @@ class Desktop(unittest.TestCase):
             real_download("https://images.unsplash.com@other.example/x", None)
 
 
+real_add = d.add.add
 real_download = d.download
 real_generate = d.codex_card.generate
 if __name__ == "__main__":
