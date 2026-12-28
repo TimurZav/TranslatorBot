@@ -1,0 +1,12 @@
+[Unit]
+Description=Process TranslatorBot My English queue
+ConditionPathExists=%h/PycharmWork/TranslatorBot/desktop.py
+ConditionPathExists=%h/.config/translatorbot/worker.env
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/PycharmWork/TranslatorBot
+EnvironmentFile=%h/.config/translatorbot/worker.env
+ExecStart=/usr/bin/python3 -B desktop.py
+TimeoutStartSec=15min
+UMask=0077

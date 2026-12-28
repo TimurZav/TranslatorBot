@@ -1,16 +1,23 @@
-import os
 import logging
-import telebot
-import requests
+import os
 from typing import Optional
-from mochi_ import MochiConnect
+
+import requests
+import telebot
 from dotenv import load_dotenv
-from langchain_openai import ChatOpenAI
-from fastapi.responses import JSONResponse
 from fastapi import FastAPI, Request, Response
 from langchain.prompts import ChatPromptTemplate
 from langchain.schema.output_parser import StrOutputParser
-from telebot.types import Message, InlineKeyboardMarkup, InlineKeyboardButton, CallbackQuery
+from langchain_openai import ChatOpenAI
+from telebot.types import (
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
+
+import anki_bot
+from mochi_ import MochiConnect
 
 # Настройка логирования
 logging.basicConfig(
@@ -23,6 +30,8 @@ load_dotenv()
 
 app = FastAPI()
 bot = telebot.TeleBot(os.environ["TOKEN"])
+app.state.bot = bot
+app.include_router(anki_bot.router)
 
 # Хранилище для временных данных карточек
 user_cards = {}
@@ -129,6 +138,11 @@ def start_bot(message: Message) -> None:
         "Я автоматически определю язык и переведу с примерами использования.\n\n"
         "Просто напиши слово и отправь мне!"
     )
+    if anki_bot.is_owner(message.from_user, message.chat):
+        welcome_text += (
+            "\n\nДля карточки нажми «Добавить в My English» под переводом. "
+            "Статус появится на кнопке. Для Mochi отправь /mochi и слово."
+        )
     bot.send_message(message.chat.id, welcome_text)
     logger.info("start message sent")
 
@@ -178,7 +192,7 @@ def translate_word(message: Message) -> None:
         keyboard.add(add_to_mochi_btn)
 
         # Сохраняем данные карточки для последующего добавления в Mochi
-        user_cards[message.message_id] = {
+        user_cards[message.chat.id, message.message_id] = {
             'word': text,
             'translation': ai_response,
             'image_url': image_url,
@@ -229,11 +243,12 @@ def handle_add_to_mochi(call: CallbackQuery):
         # Извлекаем message_id из callback_data
         message_id = int(call.data.split('_')[2])
 
-        if message_id not in user_cards:
+        key = (call.message.chat.id, message_id)
+        if key not in user_cards or user_cards[key]['user_id'] != call.from_user.id:
             bot.answer_callback_query(call.id, "❌ Данные карточки не найдены", show_alert=True)
             return
 
-        card_data = user_cards[message_id]
+        card_data = user_cards[key]
 
         # Получаем API ключ из переменных окружения
         mochi_api_key = os.getenv("MOCHI_API_KEY")
@@ -308,7 +323,7 @@ def handle_add_to_mochi(call: CallbackQuery):
                 logger.error(f"Ошибка обновления кнопки: {e}")
 
             # Удаляем данные карточки
-            del user_cards[message_id]
+            del user_cards[key]
             return
 
         # Добавляем карточку в Mochi
@@ -337,7 +352,7 @@ def handle_add_to_mochi(call: CallbackQuery):
             logger.error(f"Ошибка обновления кнопки: {e}")
 
         # Удаляем данные карточки
-        del user_cards[message_id]
+        del user_cards[key]
 
     except Exception as e:
         error_msg = str(e)
@@ -348,55 +363,47 @@ def handle_add_to_mochi(call: CallbackQuery):
 # FastAPI endpoints
 @app.get("/")
 async def root():
-    return {"status": "Bot is running"}
+    return {"status": "Bot is running", "my_english": bool(anki_bot.owner_id())}
 
 
 @app.post("/webhook")
-async def webhook(request: Request):
-    """Обработка webhook от Telegram"""
-    try:
-        json_data = await request.json()
-        logger.info(f"Received update_id: {json_data.get('update_id')}")
+def webhook(request: Request, update: dict):
+    secret = os.getenv("TELEGRAM_WEBHOOK_SECRET")
+    if (secret or os.getenv("ANKI_OWNER_ID")) and not anki_bot.authorized(
+        secret, request.headers.get("X-Telegram-Bot-Api-Secret-Token")
+    ):
+        return Response(status_code=403)
 
-        # Обрабатываем сообщения напрямую
-        if 'message' in json_data:
-            message = telebot.types.Message.de_json(json_data['message'])
-            logger.info(f"Message from {message.from_user.first_name}: {message.text}")
-
-            # Вызываем обработчики напрямую
-            if message.text and message.text.startswith('/start'):
-                start_bot(message)
-            else:
+    if "message" in update:
+        message = Message.de_json(update["message"])
+        if not message.text or not message.text.strip():
+            return Response(status_code=200)
+        command = message.text.split()[0].split("@")[0]
+        if command == "/id" and message.chat.type == "private":
+            bot.reply_to(message, f"Твой Telegram ID — {message.from_user.id}")
+        elif command == "/start":
+            start_bot(message)
+        elif command == "/mochi":
+            message.text = message.text.partition(" ")[2].strip()
+            if message.text:
                 translate_word(message)
-
-        # Обрабатываем callback queries
-        elif 'callback_query' in json_data:
-            callback_query = telebot.types.CallbackQuery.de_json(json_data['callback_query'])
-            logger.info(f"Callback query: {callback_query.data}")
-            handle_add_to_mochi(callback_query)
-
-        return Response(status_code=200)
-    except Exception as e:
-        logger.error(f"Error in webhook: {e}", exc_info=True)
-        return Response(status_code=500)
-
-
-@app.get("/set-webhook")
-async def set_webhook():
-    """Установка webhook URL"""
-    webhook_url = os.getenv("WEBHOOK_URL")
-    if not webhook_url:
-        return JSONResponse(
-            status_code=400,
-            content={"error": "WEBHOOK_URL not set in environment"}
-        )
-
-    try:
-        bot.remove_webhook()
-        bot.set_webhook(url=f"{webhook_url}/webhook")
-        return {"status": "Webhook set successfully", "url": webhook_url}
-    except Exception as e:
-        return JSONResponse(
-            status_code=500,
-            content={"error": str(e)}
-        )
+            else:
+                bot.reply_to(message, "Пример — /mochi bestow")
+        elif anki_bot.is_owner(message.from_user, message.chat) and len(message.text) <= 100:
+            try:
+                anki_bot.show_preview(bot, llm, message)
+            except Exception as exc:  # noqa: BLE001 - keep provider errors private
+                logger.warning("My English preview failed (%s)", type(exc).__name__)
+                bot.reply_to(message, "Не удалось подготовить карточку. Попробуй ещё раз.")
+        else:
+            translate_word(message)
+    elif "callback_query" in update:
+        call = CallbackQuery.de_json(update["callback_query"])
+        data = call.data or ""
+        if data.startswith("anki:"):
+            anki_bot.handle_click(bot, call)
+        elif data.startswith("add_mochi_") and call.message:
+            handle_add_to_mochi(call)
+        else:
+            bot.answer_callback_query(call.id)
+    return Response(status_code=200)

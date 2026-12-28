@@ -4,3 +4,9 @@ venv/
 __pycache__/
 *.pyc
 .idea/
+
+# Local Anki sync data and private configuration
+data/
+.env.*
+!.env.example
+.vercel/
