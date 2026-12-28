@@ -5,11 +5,13 @@ import logging
 import os
 import subprocess
 import sys
+import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urlsplit
 
 import requests
+from imageio_ffmpeg import get_ffmpeg_exe
 from PIL import Image, ImageOps
 
 import cards
@@ -52,6 +54,61 @@ def jpeg(url):
     output = io.BytesIO()
     cropped.save(output, format="JPEG", quality=87)
     return output.getvalue()
+
+
+def video(image, sound):
+    """Make a temporary, streamable Telegram MP4 without changing the Anki files."""
+    with tempfile.TemporaryDirectory() as folder:
+        root = Path(folder)
+        (root / "photo.jpg").write_bytes(image)
+        (root / "word.mp3").write_bytes(sound)
+        # Lead-in protects the first syllable. Keep short words on screen for two seconds.
+        subprocess.run(
+            [
+                get_ffmpeg_exe(),
+                "-nostdin",
+                "-v",
+                "error",
+                "-loop",
+                "1",
+                "-framerate",
+                "10",
+                "-i",
+                "photo.jpg",
+                "-i",
+                "word.mp3",
+                "-c:v",
+                "libx264",
+                "-threads",
+                "1",
+                "-preset",
+                "veryfast",
+                "-tune",
+                "stillimage",
+                "-crf",
+                "18",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "96k",
+                "-af",
+                "adelay=300:all=1,apad=pad_dur=0.25,apad=whole_dur=2",
+                "-shortest",
+                "-movflags",
+                "+faststart",
+                "preview.mp4",
+            ],
+            cwd=root,
+            check=True,
+            timeout=15,
+            stderr=subprocess.PIPE,
+        )
+        clip = (root / "preview.mp4").read_bytes()
+        if clip[4:8] != b"ftyp" or b"avc1" not in clip or b"mp4a" not in clip:
+            raise ValueError("Invalid preview video")
+        return clip
 
 
 def preview(word):

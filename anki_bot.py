@@ -7,6 +7,7 @@ import logging
 import os
 import re
 import secrets
+import subprocess
 from typing import Literal
 from uuid import UUID
 
@@ -120,36 +121,61 @@ def show_preview(bot, message):
     text = f"<b>{html.escape(word)}</b> — {html.escape(translation)}\n<i>{label}</i>" + credit(
         photo
     )
-    sent = None
+    send_preview(bot, message, text, buttons, word, media)
     if photo:
+        track(photo)
+
+
+def send_preview(bot, message, text, buttons, word, media):
+    chat_id = message.chat.id
+    options = dict(
+        caption=text,
+        parse_mode="HTML",
+        reply_to_message_id=message.message_id,
+        reply_markup=buttons,
+    )
+    if "Image" in media and "Sound" in media:
         try:
-            sent = bot.send_photo(
-                message.chat.id,
-                attachment(media["Image"], "photo.jpg"),
-                caption=text,
-                parse_mode="HTML",
-                reply_to_message_id=message.message_id,
-                reply_markup=buttons,
+            clip = preview_media.video(media["Image"], media["Sound"])
+            bot.send_video(
+                chat_id,
+                attachment(clip, "pronunciation.mp4"),
+                supports_streaming=True,
+                width=1024,
+                height=576,
+                **options,
             )
-        except (ApiException, RequestException):
-            logger.warning("Could not send preview photo")
-    if not sent:
-        bot.reply_to(
-            message, text, parse_mode="HTML", reply_markup=buttons, disable_web_page_preview=True
-        )
+            return
+        except (
+            OSError,
+            subprocess.SubprocessError,
+            RuntimeError,
+            ValueError,
+            ApiException,
+            RequestException,
+        ) as exc:
+            logger.warning("Video unavailable (%s)", type(exc).__name__)
     if "Sound" in media:
         try:
             bot.send_audio(
-                message.chat.id,
+                chat_id,
                 attachment(media["Sound"], "pronunciation.mp3"),
                 title=word,
                 performer="Kokoro · American English",
-                disable_notification=True,
+                **options,
             )
+            return
         except (ApiException, RequestException):
             logger.warning("Could not send pronunciation")
-    if photo:
-        track(photo)
+    if "Image" in media:
+        try:
+            bot.send_photo(chat_id, attachment(media["Image"], "photo.jpg"), **options)
+            return
+        except (ApiException, RequestException):
+            logger.warning("Could not send preview photo")
+    bot.reply_to(
+        message, text, parse_mode="HTML", reply_markup=buttons, disable_web_page_preview=True
+    )
 
 
 def update_status(bot, owner, message_id, status, key=None):
@@ -176,7 +202,7 @@ def handle_click(bot, call):
             key,
             call.message.message_id,
             examples_only=action == "examples",
-            caption=bool(call.message.photo),
+            caption=bool(call.message.video or call.message.audio or call.message.photo),
         )
     if not status:
         bot.answer_callback_query(call.id, "Отправь слово заново", show_alert=True)

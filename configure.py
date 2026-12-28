@@ -41,10 +41,12 @@ def main():
             photo, media = preview_media.preview("bridge")
             if not photo or set(media) != {"Image", "Sound"}:
                 raise RuntimeError("Incomplete preview")
+            clip = preview_media.video(media["Image"], media["Sound"])
             print(
-                "Preview ready: 1024x576 JPEG and Kokoro af MP3",
+                "Preview ready: 1024x576 JPEG, Kokoro af MP3 and H.264/AAC MP4",
                 len(media["Image"]),
                 len(media["Sound"]),
+                len(clip),
             )
             return
         if old_url and not bot.delete_webhook(drop_pending_updates=False, timeout=15):

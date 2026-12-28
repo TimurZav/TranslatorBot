@@ -3,6 +3,8 @@
 import base64
 import copy
 import hashlib
+import io
+import subprocess
 import os
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -12,6 +14,8 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
+from imageio_ffmpeg import get_ffmpeg_exe
+from PIL import Image
 
 import cards
 import anki_bot
@@ -70,10 +74,11 @@ MESSAGE = {
 }
 
 
-def click(data, user=USER, photo=False):
+def click(data, user=USER, kind=None):
     message = dict(MESSAGE, message_id=15)
-    if photo:
-        message["photo"] = [{"file_id": "f", "file_unique_id": "u", "width": 1024, "height": 576}]
+    if kind:
+        file = {"file_id": "f", "file_unique_id": "u", "width": 1024, "height": 576, "duration": 2}
+        message[kind] = [file] if kind == "photo" else file
         message.pop("text")
 
     return {
@@ -151,6 +156,83 @@ class BotTests(unittest.TestCase):
     @patch.object(preview_media, "pronounce", side_effect=ValueError)
     def test_audio_error_preserves_image(self, *_):
         self.assertEqual(preview_media.preview("bridge"), (PHOTO, {"Image": b"image"}))
+
+    def test_real_ffmpeg_builds_streamable_clip(self):
+        image = io.BytesIO()
+        Image.new("RGB", (1024, 576), "navy").save(image, format="JPEG")
+        sound = subprocess.check_output(
+            [
+                get_ffmpeg_exe(),
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc=r=44100:cl=mono",
+                "-t",
+                "0.5",
+                "-f",
+                "mp3",
+                "-",
+            ]
+        )
+        clip = preview_media.video(image.getvalue(), sound)
+        self.assertLess(clip.index(b"moov"), clip.index(b"mdat"))
+        subprocess.run(
+            [
+                get_ffmpeg_exe(),
+                "-v",
+                "error",
+                "-xerror",
+                "-i",
+                "pipe:0",
+                "-map",
+                "0:v:0",
+                "-map",
+                "0:a:0",
+                "-f",
+                "null",
+                "-",
+            ],
+            input=clip,
+            check=True,
+            timeout=10,
+        )
+
+    @patch.object(preview_media, "video", side_effect=subprocess.TimeoutExpired("ffmpeg", 15))
+    def test_encoding_failure_one_audio_with_buttons(self, encode):
+        msg = main.telebot.types.Message.de_json(copy.deepcopy(MESSAGE))
+        buttons = anki_bot.keyboard("Add", "anki:test")
+        anki_bot.send_preview(
+            self.bot, msg, "мост", buttons, "bridge", {"Image": b"image", "Sound": b"sound"}
+        )
+        encode.assert_called_once()
+        self.bot.send_video.assert_not_called()
+        self.bot.send_photo.assert_not_called()
+        self.bot.reply_to.assert_not_called()
+        self.bot.send_audio.assert_called_once()
+        self.assertEqual(self.bot.send_audio.call_args.kwargs["caption"], "мост")
+        self.assertIs(self.bot.send_audio.call_args.kwargs["reply_markup"], buttons)
+
+    def test_partial_preview_sends_only_one_message(self):
+        msg = main.telebot.types.Message.de_json(copy.deepcopy(MESSAGE))
+        for media, method in [
+            ({"Sound": b"sound"}, "send_audio"),
+            ({"Image": b"photo"}, "send_photo"),
+            ({}, "reply_to"),
+        ]:
+            with self.subTest(method=method):
+                self.bot.reset_mock()
+                anki_bot.send_preview(self.bot, msg, "мост", None, "bridge", media)
+                self.assertEqual([x[0] for x in self.bot.method_calls], [method])
+
+    @patch.object(jobs, "enqueue", return_value="queued")
+    def test_caption_mode_for_video_audio_and_legacy_photos(self, enqueue):
+        for kind in ("video", "audio", "photo", None):
+            with self.subTest(kind=kind):
+                update = click("anki:" + "a" * 32, kind=kind)
+                self.client.post("/webhook", headers=SECRET, json=update)
+                self.assertEqual(enqueue.call_args.kwargs["caption"], bool(kind))
 
     def test_bad_card(self):
         with self.assertRaises(ValueError):
@@ -250,20 +332,26 @@ class Integration(unittest.TestCase):
         track = self.enterContext(patch.object(cards, "track_download"))
         self.enterContext(patch.object(preview_media, "jpeg", return_value=b"previewJPEG"))
         self.enterContext(patch.object(preview_media, "pronounce", return_value=b"previewMP3"))
+        video = self.enterContext(patch.object(preview_media, "video", return_value=b"telegramMP4"))
         client = TestClient(main.app)
 
         def post(data):
             self.assertEqual(client.post("/webhook", headers=SECRET, json=data).status_code, 200)
 
         post({"message": copy.deepcopy(MESSAGE)})
-        bot.send_photo.assert_called_once()
-        bot.send_audio.assert_called_once()
-        buttons = bot.send_photo.call_args.kwargs["reply_markup"].keyboard
+        bot.send_video.assert_called_once()
+        bot.send_photo.assert_not_called()
+        bot.send_audio.assert_not_called()
+        bot.reply_to.assert_not_called()
+        video.assert_called_once_with(b"previewJPEG", b"previewMP3")
+        self.assertEqual(bot.send_video.call_args.args[1].getvalue(), b"telegramMP4")
+        self.assertIn("мост", bot.send_video.call_args.kwargs["caption"])
+        buttons = bot.send_video.call_args.kwargs["reply_markup"].keyboard
         add, examples = buttons[0][0].callback_data, buttons[1][0].callback_data
         self.assertIn("Показать примеры", buttons[1][0].text)
         self.assertIsNone(jobs.claim(OWNER))
         for _ in range(2):
-            post(click(examples, photo=True))
+            post(click(examples, kind="video"))
         job = client.post("/anki/claim", headers=AUTH).json()["job"]
         self.assertTrue(job["payload"]["examples_only"])
         self.assertNotIn("media", job)
@@ -278,16 +366,16 @@ class Integration(unittest.TestCase):
         self.assertIn(CARD.Translation1, caption.args[0])
         self.assertIn(CARD.Translation2, caption.args[0])
         self.assertEqual(caption.kwargs["reply_markup"].keyboard[0][0].callback_data, add)
-        post(click(examples, photo=True))
+        post(click(examples, kind="video"))
         self.assertIsNone(jobs.claim(OWNER))
-        post(click(add, photo=True))
+        post(click(add, kind="video"))
         job = client.post("/anki/claim", headers=AUTH).json()["job"]
         self.assertFalse(job["payload"]["examples_only"])
         self.assertEqual(job["payload"]["generated"], CARD.model_dump())
-        for field, send in (("Image", bot.send_photo), ("Sound", bot.send_audio)):
-            self.assertEqual(
-                base64.b64decode(job["media"][field]), send.call_args.args[1].getvalue()
-            )
+        self.assertEqual(
+            {k: base64.b64decode(v) for k, v in job["media"].items()},
+            {"Image": b"previewJPEG", "Sound": b"previewMP3"},
+        )
         ticket = {k: job[k] for k in ("id", "lease")}
         data = {**ticket, "card": job["payload"]["generated"]}
         prepared = client.post("/anki/prepare", headers=AUTH, json=data).json()
