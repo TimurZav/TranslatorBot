@@ -9,3 +9,4 @@ langchain-openai==0.3.16
 
 psycopg[binary]==3.3.11
 pydantic>=2.7,<3
+uvicorn==0.34.3

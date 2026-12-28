@@ -5,9 +5,11 @@ import json
 import logging
 import os
 import re
+import subprocess
 import sys
 import tempfile
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
 from uuid import UUID
@@ -23,22 +25,61 @@ LOG = logging.getLogger(__name__)
 MAX_BATCH = 5
 
 
+@contextmanager
+def connection():
+    if not os.getenv("TRANSLATOR_SSH_TARGET"):
+        yield Queue()
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        target = os.environ["TRANSLATOR_SSH_TARGET"]
+        ssh = [
+            "ssh",
+            "-S",
+            str(Path(tmp) / "control"),
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "StrictHostKeyChecking=yes",
+            "-o",
+            "IdentitiesOnly=yes",
+            "-o",
+            "ConnectTimeout=12",
+            "-o",
+            "ExitOnForwardFailure=yes",
+            "-o",
+            "ServerAliveInterval=30",
+            "-o",
+            "ServerAliveCountMax=2",
+            "-i",
+            str(Path.home() / ".ssh/laptop-to-server-a"),
+        ]
+        subprocess.run(
+            ssh + ["-fMN", "-L", "127.0.0.1:28765:127.0.0.1:18765", target], check=True, timeout=25
+        )
+        try:
+            yield Queue(tunnel=True)
+        finally:
+            subprocess.run(ssh + ["-O", "exit", target], timeout=10, check=False)
+
+
 class Queue:
-    def __init__(self):
-        self.base = os.environ["TRANSLATOR_URL"].rstrip("/")
+    def __init__(self, tunnel=False):
+        self.http = requests.Session()
+        self.http.trust_env = False
+        self.base = "http://127.0.0.1:28765" if tunnel else os.environ["TRANSLATOR_URL"].rstrip("/")
         token = os.environ.pop("ANKI_WORKER_TOKEN")
-        if not self.base.startswith("https://") or len(token) < 32:
+        if (not tunnel and not self.base.startswith("https://")) or len(token) < 32:
             raise ValueError("Check desktop queue settings")
         self.headers = {"Authorization": "Bearer " + token}
 
     def ready(self):
         # The existing deployment does not advertise support. Never send it a token.
-        r = requests.get(self.base + "/", timeout=12, allow_redirects=False)
+        r = self.http.get(self.base + "/", timeout=12, allow_redirects=False)
         r.raise_for_status()
         return r.status_code == 200 and r.json().get("my_english") is True
 
     def post(self, action, data):
-        r = requests.post(
+        r = self.http.post(
             self.base + "/anki/" + action,
             headers=self.headers,
             json=data,
@@ -195,7 +236,8 @@ def run(queue):
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
     try:
-        run(Queue())
+        with connection() as queue:
+            run(queue)
     except Exception as exc:  # noqa: BLE001 - never log API secrets or study material
         LOG.error("Queue check failed (%s). No forced sync or shutdown.", type(exc).__name__)
         sys.exit(1)

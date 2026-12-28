@@ -15,3 +15,9 @@ CREATE TABLE IF NOT EXISTS my_english_jobs (
 );
 CREATE INDEX IF NOT EXISTS my_english_pending
     ON my_english_jobs(owner_id, available_at) WHERE status = 'queued';
+
+CREATE TABLE IF NOT EXISTS my_english_owner (
+    singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
+    owner_id bigint NOT NULL CHECK (owner_id > 0),
+    linked_at timestamptz NOT NULL DEFAULT now()
+);

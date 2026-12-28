@@ -1,6 +1,7 @@
 """No Telegram, model, or Anki traffic. DB tests require a disposable local database."""
 
 import copy
+import hashlib
 import os
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -133,6 +134,31 @@ class Integration(unittest.TestCase):
     def drop(self, schema):
         with jobs.connect() as db:
             db.execute(f"DROP SCHEMA {schema} CASCADE")
+
+    def test_single_owner_polling(self):
+        env = {
+            "BOT_MODE": "polling",
+            "ANKI_OWNER_ID": "",
+            "PAIR_SHA256": hashlib.sha256(b"example-code").hexdigest(),
+        }
+        self.enterContext(patch.dict(os.environ, env))
+        self.enterContext(patch.object(main, "bot"))
+        client = TestClient(main.app)
+
+        def pair(user, code):
+            msg = dict(MESSAGE, text="/pair " + code, chat={"id": user, "type": "private"})
+            msg["from"] = dict(USER, id=user)
+            main.process_update(
+                main.telebot.types.Update.de_json({"message": msg, "update_id": 100})
+            )
+
+        self.assertEqual(client.post("/webhook", headers=SECRET, json={}).status_code, 404)
+        pair(OWNER, "bad")
+        self.assertIsNone(jobs.linked_owner())
+        pair(OWNER, "example-code")
+        pair(OWNER + 1, "example-code")
+        self.assertEqual(jobs.linked_owner(), OWNER)
+        self.assertTrue(client.get("/").json()["my_english"])
 
     def test_delivery(self):
         bot = self.enterContext(patch.object(main, "bot"))

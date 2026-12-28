@@ -10,3 +10,7 @@ data/
 .env.*
 !.env.example
 .vercel/
+app.env
+db.env
+production.env
+pair.txt

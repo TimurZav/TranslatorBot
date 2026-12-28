@@ -77,3 +77,20 @@ def complete(owner, job_id, lease, result):
         """,
             (result, result, result, owner, job_id, lease),
         ).fetchone()
+
+
+def linked_owner():
+    with connect() as db:
+        row = db.execute("SELECT owner_id FROM my_english_owner WHERE singleton").fetchone()
+        return row["owner_id"] if row else None
+
+
+def link_once(owner):
+    with connect() as db:
+        return bool(
+            db.execute(
+                "INSERT INTO my_english_owner (owner_id) VALUES (%s) "
+                "ON CONFLICT DO NOTHING RETURNING owner_id",
+                (owner,),
+            ).fetchone()
+        )

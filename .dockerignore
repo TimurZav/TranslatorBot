@@ -1,0 +1,11 @@
+*
+!requirements.txt
+!anki_bot.py
+!cards.py
+!configure.py
+!jobs.py
+!main.py
+!mochi_.py
+!poller.py
+!schema.sql
+!Dockerfile

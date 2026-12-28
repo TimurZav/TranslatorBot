@@ -1,0 +1,48 @@
+name: TranslatorBot release
+on:
+  push:
+    tags: ['release-*']
+permissions:
+  contents: read
+concurrency: translatorbot-production
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      db:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_PASSWORD: local_ci_only
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s
+          --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -r requirements.txt
+      - run: python -m unittest -v test_anki
+        env:
+          TEST_DATABASE_URL: postgresql://postgres:local_ci_only@127.0.0.1/postgres
+  deploy:
+    needs: test
+    if: github.repository == 'TimurZav/TranslatorBot' && github.actor == 'TimurZav'
+    runs-on: translatorbot-${{ github.sha }}
+    timeout-minutes: 15
+    permissions: {}
+    steps:
+      - name: Deploy reviewed release from the local checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          repo="$HOME/PycharmWork/TranslatorBot"
+          test "$(git -C "$repo" rev-parse HEAD)" = "$GITHUB_SHA"
+          git -C "$repo" archive "$GITHUB_SHA" | tar -xf -
+          /usr/bin/python3 -m unittest -v test_desktop
+          umask 077
+          "$repo/.venv/bin/python" deploy/release.py >"$HOME/.config/translatorbot/release-$GITHUB_SHA.log" 2>&1

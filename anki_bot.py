@@ -1,5 +1,6 @@
 """Owner-only Telegram UI and the authenticated desktop queue API."""
 
+import hashlib
 import logging
 import os
 import re
@@ -32,6 +33,8 @@ def authorized(expected, value):
 
 def owner_id():
     owner = os.getenv("ANKI_OWNER_ID", "")
+    if not owner and os.getenv("PAIR_SHA256") and os.getenv("DATABASE_URL"):
+        owner = str(jobs.linked_owner() or "")
     if (
         owner.isdecimal()
         and int(owner) > 0
@@ -41,6 +44,24 @@ def owner_id():
     ):
         return int(owner)
     return None
+
+
+def pair(bot, message):
+    # Only a Telegram private message received directly by the polling process.
+    if message.chat.type != "private" or message.chat.id != message.from_user.id:
+        return
+    code = message.text.partition(" ")[2].strip()
+    expected = os.getenv("PAIR_SHA256")
+    if (
+        os.getenv("BOT_MODE") == "polling"
+        and not os.getenv("ANKI_OWNER_ID")
+        and code
+        and authorized(expected, hashlib.sha256(code.encode()).hexdigest())
+        and jobs.link_once(message.from_user.id)
+    ):
+        bot.send_message(message.chat.id, "✅ My English подключена. Отправь слово для перевода.")
+    else:
+        bot.send_message(message.chat.id, "Код неверный или уже использован.")
 
 
 def is_owner(user, chat):

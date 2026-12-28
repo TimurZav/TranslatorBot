@@ -1,0 +1,43 @@
+name: translatorbot
+x-app: &app
+  image: translatorbot:${RELEASE:?release SHA required}
+  env_file: app.env
+  restart: unless-stopped
+  depends_on:
+    db:
+      condition: service_healthy
+  security_opt: [no-new-privileges:true]
+  cap_drop: [ALL]
+  logging:
+    driver: local
+services:
+  db:
+    image: postgres:16-alpine
+    env_file: db.env
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U translator -d translator"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+  api:
+    <<: *app
+    build: .
+    ports: ["127.0.0.1:18765:8000"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/',timeout=4)"]
+      interval: 5s
+      timeout: 6s
+      retries: 12
+  poller:
+    <<: *app
+    command: ["python", "poller.py"]
+    healthcheck:
+      test: ["CMD-SHELL", "test -n \"$$(find /tmp/telegram-ready -mmin -3 2>/dev/null)\""]
+      interval: 5s
+      timeout: 4s
+      retries: 15
+volumes:
+  pgdata:

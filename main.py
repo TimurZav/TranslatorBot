@@ -148,7 +148,7 @@ def start_bot(message: Message) -> None:
 
 
 def translate_word(message: Message) -> None:
-    logger.info(f"translate_word called for: {message.text}")
+    logger.info("Translation requested")
     loading_msg = None
 
     try:
@@ -234,7 +234,7 @@ def translate_word(message: Message) -> None:
                 bot.delete_message(message.chat.id, loading_msg.message_id)
             except Exception as ex:
                 logger.error(f"Ошибка удаления loading GIF: {ex}")
-        bot.reply_to(message, f"Произошла ошибка при переводе: {str(e)}\nПопробуйте еще раз.")
+        bot.reply_to(message, "Ошибка при переводе. Попробуйте ещё раз.")
 
 
 def handle_add_to_mochi(call: CallbackQuery):
@@ -357,7 +357,7 @@ def handle_add_to_mochi(call: CallbackQuery):
     except Exception as e:
         error_msg = str(e)
         logger.error(f"Ошибка добавления в Mochi: {error_msg}")
-        bot.answer_callback_query(call.id, f"❌ Ошибка: {error_msg}", show_alert=True)
+        bot.answer_callback_query(call.id, "Ошибка добавления в Mochi", show_alert=True)
 
 
 # FastAPI endpoints
@@ -368,18 +368,27 @@ async def root():
 
 @app.post("/webhook")
 def webhook(request: Request, update: dict):
+    if os.getenv("BOT_MODE") == "polling":
+        return Response(status_code=404)
     secret = os.getenv("TELEGRAM_WEBHOOK_SECRET")
     if (secret or os.getenv("ANKI_OWNER_ID")) and not anki_bot.authorized(
         secret, request.headers.get("X-Telegram-Bot-Api-Secret-Token")
     ):
         return Response(status_code=403)
 
-    if "message" in update:
-        message = Message.de_json(update["message"])
+    process_update(telebot.types.Update.de_json({"update_id": 0, **update}))
+    return Response(status_code=200)
+
+
+def process_update(update):
+    if update.message:
+        message = update.message
         if not message.text or not message.text.strip():
-            return Response(status_code=200)
+            return
         command = message.text.split()[0].split("@")[0]
-        if command == "/id" and message.chat.type == "private":
+        if command == "/pair":
+            anki_bot.pair(bot, message)
+        elif command == "/id" and message.chat.type == "private":
             bot.reply_to(message, f"Твой Telegram ID — {message.from_user.id}")
         elif command == "/start":
             start_bot(message)
@@ -397,8 +406,8 @@ def webhook(request: Request, update: dict):
                 bot.reply_to(message, "Не удалось подготовить карточку. Попробуй ещё раз.")
         else:
             translate_word(message)
-    elif "callback_query" in update:
-        call = CallbackQuery.de_json(update["callback_query"])
+    elif update.callback_query:
+        call = update.callback_query
         data = call.data or ""
         if data.startswith("anki:"):
             anki_bot.handle_click(bot, call)
@@ -406,4 +415,3 @@ def webhook(request: Request, update: dict):
             handle_add_to_mochi(call)
         else:
             bot.answer_callback_query(call.id)
-    return Response(status_code=200)
